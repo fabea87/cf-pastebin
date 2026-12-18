@@ -1,0 +1,20 @@
+{
+  "name": "cf-pastebin",
+  "version": "1.0.0",
+  "description": "paste.rs-compatible pastebin on Cloudflare Workers with Markdown rendering, syntax highlighting and an MCP endpoint",
+  "private": true,
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node test/smoke.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "marked": "^18.4.2"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}

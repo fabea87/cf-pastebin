@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-pastebin",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true
+  },
+  // Bind your domain (e.g. paste.example.com) here or in the dashboard under
+  // Workers > cf-pastebin > Settings > Domains & Routes. No code change needed:
+  // every absolute URL in pages, API responses and MCP output is derived from
+  // the incoming request host.
+  // "routes": [{ "pattern": "paste.example.com", "custom_domain": true }],
+  //
+  // Optional: pin every generated link to one canonical origin, even when the
+  // worker is reached through *.workers.dev or a proxy.
+  // "vars": { "PUBLIC_BASE_URL": "https://paste.example.com" },
+  "kv_namespaces": [
+    {
+      "binding": "PASTES",
+      "id": "b88074244f3f40aea81ba9631f187bb8"
+    }
+  ]
+}
