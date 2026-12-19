@@ -283,5 +283,146 @@ check("PUBLIC_BASE_URL override", (await res.text()).trim().startsWith("https://
 res = await worker.fetch(new Request("https://cf-pastebin.workers.dev/", { headers: { Accept: "text/html" } }), env2, {});
 check("override applied to pages", (await res.text()).includes("https://paste.acme.dev/web"));
 
+console.log("== discovery & content negotiation ==");
+res = await call("/.well-known/mcp.json");
+const card = await res.json();
+check("well-known mcp card", res.status === 200 && card.mcp.endpoint === `${BASE}/mcp` && card.tools.length === 5);
+
+res = await call("/llms.txt");
+body = await res.text();
+check("llms.txt", res.status === 200 && res.headers.get("content-type").startsWith("text/markdown") && body.includes("update_paste"));
+
+res = await call("/health");
+const health = await res.json();
+check("health endpoint", res.status === 200 && health.ok === true && health.version === "1.1.0");
+
+res = await call("/", { headers: { Accept: "application/json" } });
+check("GET / Accept: json", res.status === 200 && (await res.json()).name === "cf-pastebin");
+
+res = await call("/", { headers: { Accept: "text/markdown" } });
+check("GET / Accept: markdown", res.status === 200 && (await res.text()).includes("# cf-pastebin"));
+
+res = await call("/", { headers: { Accept: "text/html" } });
+check("Link rel=mcp header", (res.headers.get("link") || "").includes(`rel="mcp"`));
+
+console.log("== etag, head, ext inference, content-length ==");
+res = await call("/", {
+  method: "POST",
+  body: "# Auto",
+  headers: { "X-Filename": "report.md" },
+});
+const autoView = res.headers.get("X-Paste-View-Url");
+const autoId = res.headers.get("X-Paste-Id");
+check("auto ext from X-Filename", autoView === `${BASE}/${autoId}.md`, autoView || "");
+
+res = await call(`/${autoId}`);
+const etag = res.headers.get("ETag");
+check("GET /<id> returns ETag", Boolean(etag));
+res = await call(`/${autoId}`, { headers: { "If-None-Match": etag } });
+check("If-None-Match -> 304", res.status === 304, `got ${res.status}`);
+
+res = await call(`/raw/${autoId}`, { method: "HEAD" });
+check("HEAD /raw/<id> -> 200", res.status === 200, `got ${res.status}`);
+
+res = await call("/", {
+  method: "POST",
+  body: "tiny",
+  headers: { "Content-Length": "999999" },
+});
+check("Content-Length fast reject -> 413", res.status === 413, `got ${res.status}`);
+
+console.log("== hashed & legacy delete tokens ==");
+res = await call("/?ext=txt", {
+  method: "POST",
+  body: "hashed secret",
+  headers: { "X-Delete-Token": "my-secret" },
+});
+const hashId = pasteId(await res.text());
+const storedRaw = JSON.parse(await env.PASTES.get("p:" + hashId));
+check("delete token stored hashed", !storedRaw.deleteToken && typeof storedRaw.deleteTokenHash === "string" && storedRaw.deleteTokenHash.length === 64);
+res = await call(`/${hashId}`, { method: "DELETE", headers: { "X-Delete-Token": "wrong" } });
+check("wrong token -> 403", res.status === 403);
+res = await call(`/${hashId}`, { method: "DELETE", headers: { "X-Delete-Token": "my-secret" } });
+check("correct hashed token -> 200", res.status === 200);
+
+await env.PASTES.put(
+  "p:leg01",
+  JSON.stringify({ v: 1, id: "leg01", content: "legacy", ext: "txt", created: "2025-01-01T00:00:00.000Z", size: 6, deleteToken: "oldtok" }),
+  { metadata: { ext: "txt", created: "2025-01-01T00:00:00.000Z", size: 6, filename: "" } },
+);
+res = await call("/leg01", { method: "DELETE", headers: { "X-Delete-Token": "bad" } });
+check("legacy token wrong -> 403", res.status === 403);
+res = await call("/leg01", { method: "DELETE", headers: { "X-Delete-Token": "oldtok" } });
+check("legacy token ok -> 200", res.status === 200);
+
+console.log("== MCP v2 features ==");
+res = await call("/mcp", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "1999-01-01" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+});
+check("unsupported MCP-Protocol-Version -> 400", res.status === 400, `got ${res.status}`);
+
+res = await call("/mcp", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+});
+check("echoes MCP-Protocol-Version", res.headers.get("MCP-Protocol-Version") === "2025-11-25");
+
+r = await mcp("tools/list");
+const tools = r.body.result.tools;
+const createTool = tools.find((t) => t.name === "create_paste");
+check("tools include update_paste + annotations + outputSchema", tools.some((t) => t.name === "update_paste") && createTool.annotations.readOnlyHint === false && Boolean(createTool.outputSchema));
+
+r = await mcp("tools/call", {
+  name: "create_paste",
+  arguments: { content: "line1\nline2\nline3\nline4", filename: "sample.log", delete_token: "utok" },
+});
+const upRec = r.body.result.structuredContent;
+check("create_paste returns structuredContent & view_url", Boolean(upRec?.id) && upRec.resource_uri === `paste://${upRec.id}` && upRec.ext === "log");
+
+r = await mcp("tools/call", {
+  name: "read_paste",
+  arguments: { id: upRec.id, start_line: 2, end_line: 3 },
+});
+check("read_paste line slicing", r.body.result.content[0].text === "line2\nline3", JSON.stringify(r.body.result.content[0].text));
+
+r = await mcp("tools/call", {
+  name: "read_paste",
+  arguments: { id: upRec.id, format: "info" },
+});
+check("read_paste info has line_count", r.body.result.structuredContent.line_count === 4);
+
+r = await mcp("tools/call", {
+  name: "update_paste",
+  arguments: { id: upRec.id, content: "# Updated", ext: "md" },
+});
+check("update_paste without token -> isError", r.body.result.isError === true);
+
+r = await mcp("tools/call", {
+  name: "update_paste",
+  arguments: { id: upRec.id, content: "# Updated", ext: "md", delete_token: "utok" },
+});
+const afterUp = r.body.result.structuredContent;
+check("update_paste updates in place", afterUp.id === upRec.id && afterUp.rev === 2 && afterUp.ext === "md" && afterUp.view_url === `${BASE}/${upRec.id}.md`);
+
+r = await mcp("tools/call", { name: "list_pastes", arguments: { ext: "md", query: "sample" } });
+const filtered = r.body.result.structuredContent;
+check("list_pastes filters by ext & query", filtered.pastes.length === 1 && filtered.pastes[0].id === upRec.id, JSON.stringify(filtered));
+
+r = await mcp("tools/call", { name: "list_pastes", arguments: { limit: 1 } });
+const page1 = r.body.result.structuredContent;
+check("list_pastes offset cursor pagination", page1.pastes.length === 1 && !page1.list_complete && page1.cursor.startsWith("off:"));
+
+r = await mcp("resources/read", { uri: `paste://${upRec.id}.md` });
+check("resources/read .md -> html", r.body.result.contents[0].mimeType === "text/html" && r.body.result.contents[0].text.includes("<h1>Updated</h1>"));
+
+r = await mcp("prompts/list");
+check("prompts/list non-empty", r.body.result.prompts.length === 2);
+
+r = await mcp("prompts/get", { name: "inspect_paste", arguments: { id: upRec.id } });
+check("prompts/get inspect_paste", r.body.result.messages[0].content.text.includes(upRec.id));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

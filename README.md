@@ -5,20 +5,25 @@ paste.rs-compatible pastebin on Cloudflare Workers (KV storage), plus Markdown r
 - Live: **https://cf-pastebin.fabea.workers.dev**
 - Web form: https://cf-pastebin.fabea.workers.dev/web
 - MCP endpoint: `https://cf-pastebin.fabea.workers.dev/mcp`
+- Discovery: `https://cf-pastebin.fabea.workers.dev/.well-known/mcp.json` | `https://cf-pastebin.fabea.workers.dev/llms.txt` | `https://cf-pastebin.fabea.workers.dev/health`
 
 ## API (same as paste.rs)
 
 | Method | Path | Behavior |
 |---|---|---|
-| `POST` | `/` | Body = raw text. `201` with two lines: raw URL then `.md` URL (also in `X-Paste-Raw-Url` / `X-Paste-Md-Url`, `Location` = raw). `413` if > 393216 bytes (384 KiB), `400` if empty, `429` rate limited (60/min/IP). Optional: `?ext=md`, `?ttl=3600` (min 60s), header `X-Delete-Token`, `X-Filename`. |
-| `GET` | `/<id>` | Raw paste, `text/plain; charset=utf-8`. |
-| `GET` | `/<id>.md` | Rendered Markdown HTML (`md`/`mdown`/`markdown`). Raw HTML in the source is escaped, `javascript:` links neutralized. |
-| `GET` | `/<id>.<code-ext>` | Syntax-highlighted HTML (highlight.js from CDN). |
+| `GET` | `/` | Content-negotiated: HTML docs (MCP-first), Markdown (`Accept: text/markdown`), or discovery JSON (`Accept: application/json`). Emits `Link: <.../mcp>; rel="mcp"`. |
+| `POST` | `/` | Body = raw text. `201` with two lines: raw URL then `.md` URL (also in `X-Paste-Raw-Url`, `X-Paste-Md-Url`, `X-Paste-View-Url`, `Location` = raw). `413` if > 393216 bytes (384 KiB, fast-rejected via `Content-Length`), `400` if empty, `429` rate limited (60/min/IP). Optional: `?ext=md` (auto-inferred from `X-Filename` or `Content-Type` when omitted), `?ttl=3600` (min 60s), header `X-Delete-Token` (stored SHA-256 hashed), `X-Filename`. |
+| `GET` | `/<id>` | Raw paste, `text/plain; charset=utf-8` (with `ETag` / `304 Not Modified`). |
+| `GET` | `/<id>.md` | Rendered Markdown HTML (`md`/`mdown`/`markdown`/`mkd`/`mdx`), dark-mode aware, copy URL & `paste://<id>` buttons. Raw HTML in the source is escaped, unsafe URLs neutralized. |
+| `GET` | `/<id>.<code-ext>` | Syntax-highlighted HTML (highlight.js light/dark CDN stylesheets). |
 | `GET` | `/<id>.<format-ext>` | Raw with matching Content-Type (`txt`, `csv`, `tsv`, `log`, `ics`, `vcf`, `srt`, `vtt`). |
 | `GET` | `/<id>.<other>` | Unmodified text. |
-| `GET` | `/raw/<id>` | Alias for raw. |
-| `DELETE` | `/<id>` | Delete. `403` if the paste was created with `X-Delete-Token` and the token is missing/wrong. |
-| `GET/POST` | `/web` | paste.rs-style web form. POST → `303` to `/<id>.<ext>`. |
+| `GET/HEAD` | `/raw/<id>` | Alias for raw (also supports `DELETE`). |
+| `DELETE` | `/<id>` | Delete (rate limited). `403` if the paste was created with `X-Delete-Token` and the token is missing/wrong. |
+| `GET/POST` | `/web` | paste.rs-style web form with optional filename, TTL, and delete token. POST → `303` to `/<id>.<ext>`. |
+| `GET` | `/.well-known/mcp.json` | Machine-readable MCP discovery card. |
+| `GET` | `/llms.txt` | Concise Markdown reference for agents/LLMs. |
+| `GET` | `/health` | Health probe JSON. |
 | `POST` | `/mcp` | MCP (JSON-RPC 2.0, stateless streamable HTTP). |
 
 Deviation from paste.rs: oversized uploads return `413` instead of a `206` partial paste (no silent data loss).
@@ -58,18 +63,21 @@ Client config (Claude Desktop / Claude Code / Codex / any streamable-HTTP MCP cl
 }
 ```
 
-Tools:
+Tools (all with MCP `annotations`; structured JSON tools also expose `outputSchema` and `structuredContent`):
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `create_paste` | `content` (req), `ext`, `ttl_seconds`, `delete_token`, `filename` | JSON `{id, url, raw_url, markdown_url, ext, size, created[, delete_token]}` |
-| `read_paste` | `id` (req), `format` = `raw` \| `markdown` \| `info` | raw text / rendered HTML / metadata JSON |
+| `create_paste` | `content` (req), `ext`, `ttl_seconds`, `delete_token`, `filename` | `{id, url, raw_url, markdown_url, view_url, resource_uri, ext, size, created, rev, has_delete_token, ...}` |
+| `read_paste` | `id` (req), `format` = `raw` \| `markdown` \| `info`, optional `start_line`, `end_line` | raw text (optionally line-sliced) / rendered HTML / metadata JSON (with `line_count`) |
+| `update_paste` | `id` (req), optional `content`, `ext`, `filename`, `ttl_seconds`, `delete_token` | updated paste metadata JSON (keeps same id/URL, increments `rev`) |
 | `delete_paste` | `id` (req), `delete_token` | `{deleted: true, id}` |
-| `list_pastes` | `limit` (1–100, default 20), `cursor` | `{pastes: [{id, url, ext, size, created, filename}], cursor, list_complete}` — page sorted newest-first (KV has no time index; paging is lexicographic by id) |
+| `list_pastes` | `limit` (1–100, default 20), `cursor`, optional `ext`, `query` | `{pastes: [{id, url, view_url, resource_uri, ext, size, created, updated, filename}], cursor, list_complete}` — sorted newest-first across up to 1,000 keys per KV list call |
 
-Resources: `paste://{id}` (template) and `resources/list` (latest 50 pastes). `resources/read` supports `paste://<id>` and `paste://<id>.md`.
+Resources: `paste://{id}` (raw text) and `paste://{id}.md` (rendered HTML); `resources/list` returns the 50 newest pastes with `mimeType`, `size`, and `annotations.lastModified`.
 
-Also handled: `initialize`, `notifications/*` (`202`), `ping`, `logging/setLevel`, `prompts/list` (empty).
+Prompts: `share_markdown` and `inspect_paste`.
+
+Also handled: `initialize`, `MCP-Protocol-Version` validation & echoing (`2024-11-05` .. `2025-11-25`), `notifications/*` (`202`), `ping`, `logging/setLevel`.
 
 ## Custom domain
 
