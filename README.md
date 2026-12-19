@@ -12,15 +12,17 @@ paste.rs-compatible pastebin on Cloudflare Workers (KV storage), plus Markdown r
 | Method | Path | Behavior |
 |---|---|---|
 | `GET` | `/` | Content-negotiated: HTML docs (MCP-first), Markdown (`Accept: text/markdown`), or discovery JSON (`Accept: application/json`). Emits `Link: <.../mcp>; rel="mcp"`. |
-| `POST` | `/` | Body = raw text. `201` with two lines: raw URL then `.md` URL (also in `X-Paste-Raw-Url`, `X-Paste-Md-Url`, `X-Paste-View-Url`, `Location` = raw). `413` if > 393216 bytes (384 KiB, fast-rejected via `Content-Length`), `400` if empty, `429` rate limited (60/min/IP). Optional: `?ext=md` (auto-inferred from `X-Filename` or `Content-Type` when omitted), `?ttl=3600` (min 60s), header `X-Delete-Token` (stored SHA-256 hashed), `X-Filename`. |
-| `GET` | `/<id>` | Raw paste, `text/plain; charset=utf-8` (with `ETag` / `304 Not Modified`). |
+| `POST` | `/` | Body = raw text. `201` with two lines: raw URL then `.md` URL (also in `X-Paste-Raw-Url`, `X-Paste-Md-Url`, `X-Paste-View-Url`, `Location` = raw). `413` if > 393216 bytes (384 KiB, fast-rejected via `Content-Length`), `400` if empty, `429` rate limited (60/min/IP). Optional: `?ext=md` (auto-inferred from `X-Filename` or `Content-Type` when omitted), `?ttl=3600` (min 60s), `?burn=1` (burn after reading; defaults to 24h TTL if omitted), header `X-Delete-Token` (stored SHA-256 hashed), `X-Filename`. |
+| `GET` | `/<id>` | Raw paste, `text/plain; charset=utf-8` (with `ETag` / `304 Not Modified`). Optional `?rev=N` (historical revision) or `?versions=1` (revision list JSON). Burn pastes delete on first non-HEAD read and return `X-Paste-Burned: true`. |
+| `GET` | `/<id>.diff` | Unified diff of revision history (optional `?rev=N`, `?format=raw`). Falls back to normal syntax highlighting if the paste itself is a `.diff` file with no history/`?rev=`. |
 | `GET` | `/<id>.md` | Rendered Markdown HTML (`md`/`mdown`/`markdown`/`mkd`/`mdx`), dark-mode aware, copy URL & `paste://<id>` buttons. Raw HTML in the source is escaped, unsafe URLs neutralized. |
 | `GET` | `/<id>.<code-ext>` | Syntax-highlighted HTML (highlight.js light/dark CDN stylesheets). |
 | `GET` | `/<id>.<format-ext>` | Raw with matching Content-Type (`txt`, `csv`, `tsv`, `log`, `ics`, `vcf`, `srt`, `vtt`). |
 | `GET` | `/<id>.<other>` | Unmodified text. |
 | `GET/HEAD` | `/raw/<id>` | Alias for raw (also supports `DELETE`). |
 | `DELETE` | `/<id>` | Delete (rate limited). `403` if the paste was created with `X-Delete-Token` and the token is missing/wrong. |
-| `GET/POST` | `/web` | paste.rs-style web form with optional filename, TTL, and delete token. POST → `303` to `/<id>.<ext>`. |
+| `GET/POST` | `/web` | paste.rs-style web form with optional filename, TTL, delete token, and burn-after-reading. POST → `303` to `/<id>.<ext>`. |
+| `GET` | `/stats` | KV storage, gzip compression, and quota/self-maintenance breakdown (`quota.usage_pct`, `quota.over_threshold`, `quota.last_run`, `largest`, `oldest_permanent`). |
 | `GET` | `/.well-known/mcp.json` | Machine-readable MCP discovery card. |
 | `GET` | `/llms.txt` | Concise Markdown reference for agents/LLMs. |
 | `GET` | `/health` | Health probe JSON. |
@@ -67,11 +69,13 @@ Tools (all with MCP `annotations`; structured JSON tools also expose `outputSche
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `create_paste` | `content` (req), `ext`, `ttl_seconds`, `delete_token`, `filename` | `{id, url, raw_url, markdown_url, view_url, resource_uri, ext, size, created, rev, has_delete_token, ...}` |
-| `read_paste` | `id` (req), `format` = `raw` \| `markdown` \| `info`, optional `start_line`, `end_line` | raw text (optionally line-sliced) / rendered HTML / metadata JSON (with `line_count`) |
-| `update_paste` | `id` (req), optional `content`, `ext`, `filename`, `ttl_seconds`, `delete_token` | updated paste metadata JSON (keeps same id/URL, increments `rev`) |
+| `create_paste` | `content` (req), `ext`, `ttl_seconds`, `burn_after_read`, `delete_token`, `filename` | `{id, url, raw_url, markdown_url, view_url, diff_url, resource_uri, ext, size, created, rev, burn_after_read, has_delete_token, ...}` |
+| `read_paste` | `id` (req), `format` = `raw` \| `markdown` \| `info` \| `history` \| `diff`, optional `rev`, `start_line`, `end_line` | raw text / rendered HTML / metadata JSON (never burns) / revision list / unified diff |
+| `update_paste` | `id` (req), optional `content`, `start_line`, `end_line`, `restore_rev`, `save_history`, `ext`, `filename`, `ttl_seconds`, `delete_token` | updated paste metadata JSON (keeps same id/URL, records reverse-patch history) |
+| `append_paste` | `id` (req), `content` (req), optional `separator`, `save_history`, `delete_token` | updated paste metadata JSON (appends text with compact history patch) |
 | `delete_paste` | `id` (req), `delete_token` | `{deleted: true, id}` |
-| `list_pastes` | `limit` (1–100, default 20), `cursor`, optional `ext`, `query` | `{pastes: [{id, url, view_url, resource_uri, ext, size, created, updated, filename}], cursor, list_complete}` — sorted newest-first across up to 1,000 keys per KV list call |
+| `list_pastes` | `limit` (1–100, default 20), `cursor`, optional `ext`, `query`, `include_stats` | `{pastes: [...], cursor, list_complete[, stats]}` — sorted newest-first across up to 1,000 keys per KV list call |
+| `prune_pastes` | `dry_run` (default `true`), `enforce_quota` OR at least one of `older_than_days`, `larger_than_bytes`, `ext` | `{dry_run, status?, usage_pct?, matched_count, deleted_count, freed_raw_bytes, freed_kv_bytes, skipped_protected, candidates}` (skips token-protected pastes) |
 
 Resources: `paste://{id}` (raw text) and `paste://{id}.md` (rendered HTML); `resources/list` returns the 50 newest pastes with `mimeType`, `size`, and `annotations.lastModified`.
 
@@ -130,7 +134,9 @@ npx wrangler deploy
 
 ## Notes
 
-- Storage: one KV key per paste (`p:<id>`), value JSON `{v,id,content,ext,created,size,filename?,deleteToken?,ttl?}`; metadata (`ext`, `created`, `size`, `filename`) is stored as KV metadata for `list_pastes`.
-- IDs: 5 chars of `[a-z0-9]`, retried on collision.
+- Storage: one KV key per paste (`p:<id>`). Records >= 512 bytes are automatically gzip-compressed via `CompressionStream` (typically 60–80% smaller in KV) with transparent magic-byte decoding so legacy uncompressed JSON stays readable.
+- Revision history: inline reverse-patch chain capped at 10 revisions / 128 KiB total raw patch bytes (zero extra KV keys/writes).
+- Auto-expiry & self-maintenance: unread `burn_after_read` pastes default to a 24h TTL. A daily Cron Trigger (`0 3 * * *` UTC) monitors total KV usage against `KV_QUOTA_BYTES` (default `1 GB`); if usage exceeds `KV_HIGH_WATERMARK_PCT` (default `75%`), it evicts the oldest unprotected entries until usage drops to `KV_TARGET_PCT` (default `65%`, max `200` deletes/run) and records the run summary in `m:last_run` (visible via `GET /stats`). Set optional `DEFAULT_TTL_SECONDS` in `wrangler.jsonc` `vars` to auto-expire all new pastes.
+- IDs: 5 chars of `[a-z0-9]` (rejection-sampled, auto-widens up to 8 chars on collision).
 - Rate limiting is best-effort per isolate (create 60/min/IP, delete 120/min/IP).
 - Pages are served with a strict CSP; raw HTML inside Markdown is escaped and unsafe URL schemes are replaced with `#`.

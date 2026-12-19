@@ -14,7 +14,18 @@
   //
   // Optional: pin every generated link to one canonical origin, even when the
   // worker is reached through *.workers.dev or a proxy.
-  // "vars": { "PUBLIC_BASE_URL": "https://paste.example.com" },
+  // "vars": {
+  //   "PUBLIC_BASE_URL": "https://paste.example.com",
+  //   "DEFAULT_TTL_SECONDS": "2592000",  // optional auto-expiry for new pastes (e.g. 30 days)
+  //   "KV_QUOTA_BYTES": "1000000000",    // default 1 GB (free tier)
+  //   "KV_HIGH_WATERMARK_PCT": "75",     // trigger eviction above 75%
+  //   "KV_TARGET_PCT": "65",             // evict oldest down to 65%
+  //   "MAINT_MAX_DELETES": "200",        // max deletes per scheduled run
+  //   "MAINT_EVICT_PROTECTED": "false"   // keep token-protected pastes
+  // },
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
   "kv_namespaces": [
     {
       "binding": "PASTES",

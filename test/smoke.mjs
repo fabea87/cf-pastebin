@@ -6,8 +6,16 @@ class FakeKV {
   constructor() {
     this.store = new Map();
   }
-  async get(key) {
-    return this.store.has(key) ? this.store.get(key).value : null;
+  async get(key, type) {
+    if (!this.store.has(key)) return null;
+    const v = this.store.get(key).value;
+    if (type === "arrayBuffer") {
+      if (v instanceof Uint8Array) return v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
+      if (v instanceof ArrayBuffer) return v;
+      return new TextEncoder().encode(String(v)).buffer;
+    }
+    if (v instanceof Uint8Array) return new TextDecoder().decode(v);
+    return v;
   }
   async put(key, value, opts = {}) {
     this.store.set(key, { value, metadata: opts.metadata || null });
@@ -286,7 +294,7 @@ check("override applied to pages", (await res.text()).includes("https://paste.ac
 console.log("== discovery & content negotiation ==");
 res = await call("/.well-known/mcp.json");
 const card = await res.json();
-check("well-known mcp card", res.status === 200 && card.mcp.endpoint === `${BASE}/mcp` && card.tools.length === 5);
+check("well-known mcp card", res.status === 200 && card.mcp.endpoint === `${BASE}/mcp` && card.tools.length === 7);
 
 res = await call("/llms.txt");
 body = await res.text();
@@ -294,7 +302,7 @@ check("llms.txt", res.status === 200 && res.headers.get("content-type").startsWi
 
 res = await call("/health");
 const health = await res.json();
-check("health endpoint", res.status === 200 && health.ok === true && health.version === "1.1.0");
+check("health endpoint", res.status === 200 && health.ok === true && health.version === "1.3.0");
 
 res = await call("/", { headers: { Accept: "application/json" } });
 check("GET / Accept: json", res.status === 200 && (await res.json()).name === "cf-pastebin");
@@ -423,6 +431,156 @@ check("prompts/list non-empty", r.body.result.prompts.length === 2);
 
 r = await mcp("prompts/get", { name: "inspect_paste", arguments: { id: upRec.id } });
 check("prompts/get inspect_paste", r.body.result.messages[0].content.text.includes(upRec.id));
+
+console.log("== gzip KV compression ==");
+const bigText = ("# Section\n" + "Repeatable applied linguistics corpus text line for compression testing.\n").repeat(80);
+res = await call("/?ext=md", { method: "POST", body: bigText });
+const gzId = pasteId(await res.text());
+const gzEntry = env.PASTES.store.get("p:" + gzId);
+check(
+  "large paste stored gzipped & smaller",
+  gzEntry.metadata.gz === 1 && gzEntry.metadata.kvSize < gzEntry.metadata.size / 3 && gzEntry.value instanceof Uint8Array,
+  `gz=${gzEntry.metadata.gz} kv=${gzEntry.metadata.kvSize} raw=${gzEntry.metadata.size}`,
+);
+res = await call(`/${gzId}`);
+check("gzipped paste decodes identically", (await res.text()) === bigText);
+
+console.log("== burn-after-reading ==");
+res = await call("/?burn=1", { method: "POST", body: "one-time secret" });
+const burnId = pasteId(await res.text());
+res = await call(`/${burnId}`, { method: "HEAD" });
+check("HEAD does not burn", res.status === 200);
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: burnId, format: "info" } });
+check("format=info does not burn", !r.body.result.isError && r.body.result.structuredContent.burn_after_read === true && r.body.result.structuredContent.ttl_seconds === 86400);
+res = await call(`/${burnId}`);
+check("first GET returns secret & X-Paste-Burned", res.status === 200 && (await res.text()) === "one-time secret" && res.headers.get("X-Paste-Burned") === "true" && res.headers.get("Cache-Control") === "no-store");
+res = await call(`/${burnId}`);
+check("second GET -> 404 (burned)", res.status === 404);
+
+r = await mcp("tools/call", { name: "create_paste", arguments: { content: "mcp secret", burn_after_read: true } });
+const mcpBurnId = r.body.result.structuredContent.id;
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: mcpBurnId } });
+check("MCP read_paste burns", r.body.result.content[0].text === "mcp secret");
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: mcpBurnId } });
+check("MCP second read -> isError", r.body.result.isError === true);
+
+console.log("== append, line-range patch, history, diff, restore ==");
+r = await mcp("tools/call", { name: "create_paste", arguments: { content: "alpha\nbeta\ngamma", ext: "txt" } });
+const hId = r.body.result.structuredContent.id;
+r = await mcp("tools/call", { name: "append_paste", arguments: { id: hId, content: "delta" } });
+check("append_paste -> rev 2", r.body.result.structuredContent.rev === 2 && r.body.result.structuredContent.history_count === 1);
+
+r = await mcp("tools/call", { name: "update_paste", arguments: { id: hId, content: "BETA-2", start_line: 2, end_line: 2 } });
+check("update_paste line patch -> rev 3", r.body.result.structuredContent.rev === 3 && r.body.result.structuredContent.diff_url === `${BASE}/${hId}.diff`);
+
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: hId } });
+check("patched content exact", r.body.result.content[0].text === "alpha\nBETA-2\ngamma\ndelta");
+
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: hId, rev: 1 } });
+check("reconstruct rev 1 exact", r.body.result.content[0].text === "alpha\nbeta\ngamma");
+
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: hId, format: "history" } });
+check("format=history returns 3 revisions", r.body.result.structuredContent.revisions.length === 3);
+
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: hId, format: "diff", rev: 1 } });
+const diffTxt = r.body.result.content[0].text;
+check("format=diff shows unified hunk", diffTxt.includes("-beta") && diffTxt.includes("+BETA-2") && diffTxt.includes("+delta"), diffTxt);
+
+res = await call(`/${hId}.diff?format=raw`);
+check("GET /<id>.diff?format=raw", res.status === 200 && (await res.text()).includes("+BETA-2"));
+
+res = await call(`/${hId}?versions=1`);
+check("GET /<id>?versions=1", res.status === 200 && (await res.json()).current_rev === 3);
+
+r = await mcp("tools/call", { name: "update_paste", arguments: { id: hId, restore_rev: 1 } });
+check("restore_rev -> rev 4", r.body.result.structuredContent.rev === 4);
+r = await mcp("tools/call", { name: "read_paste", arguments: { id: hId } });
+check("restored content matches rev 1", r.body.result.content[0].text === "alpha\nbeta\ngamma");
+
+console.log("== storage stats & prune ==");
+res = await call("/stats");
+const stats = await res.json();
+check("GET /stats compression stats", res.status === 200 && stats.paste_count > 0 && stats.compressed_count >= 1 && stats.stored_kv_bytes < stats.logical_bytes, JSON.stringify(stats));
+
+r = await mcp("tools/call", { name: "list_pastes", arguments: { include_stats: true, limit: 5 } });
+check("list_pastes include_stats", Boolean(r.body.result.structuredContent.stats?.paste_count));
+
+// Seed an old unprotected paste and an old protected paste
+const oldDate = "2020-01-01T00:00:00.000Z";
+await env.PASTES.put(
+  "p:old01",
+  JSON.stringify({ v: 3, id: "old01", rev: 1, content: "old unprotected", ext: "log", created: oldDate, size: 15 }),
+  { metadata: { ext: "log", created: oldDate, updated: oldDate, size: 15, kvSize: 15, gz: 0, protected: 0 } },
+);
+await env.PASTES.put(
+  "p:old02",
+  JSON.stringify({ v: 3, id: "old02", rev: 1, content: "old protected", ext: "log", created: oldDate, size: 13, deleteTokenHash: "x" }),
+  { metadata: { ext: "log", created: oldDate, updated: oldDate, size: 13, kvSize: 13, gz: 0, protected: 1 } },
+);
+
+r = await mcp("tools/call", { name: "prune_pastes", arguments: {} });
+check("prune_pastes requires filter", r.body.result.isError === true);
+
+r = await mcp("tools/call", { name: "prune_pastes", arguments: { older_than_days: 30, ext: "log" } });
+const dry = r.body.result.structuredContent;
+check("prune_pastes dry_run skips protected", dry.dry_run === true && dry.matched_count === 1 && dry.deleted_count === 0 && dry.skipped_protected === 1, JSON.stringify(dry));
+
+r = await mcp("tools/call", { name: "prune_pastes", arguments: { older_than_days: 30, ext: "log", dry_run: false } });
+const real = r.body.result.structuredContent;
+check("prune_pastes executes delete", real.deleted_count === 1 && real.freed_kv_bytes === 15);
+check("old unprotected gone, protected kept", (await env.PASTES.get("p:old01")) === null && (await env.PASTES.get("p:old02")) !== null);
+
+console.log("== self-maintenance quota cron ==");
+const qKv = new FakeKV();
+const qEnv = {
+  PASTES: qKv,
+  KV_QUOTA_BYTES: "1024",
+  KV_HIGH_WATERMARK_PCT: "75",
+  KV_TARGET_PCT: "65",
+};
+// 3 unprotected pastes of 300B each = 900B (87.9% > 75% = 768B); target = 665B -> evicts 1 oldest (q0001) leaving 600B
+const seedMeta = (created, kvSize, prot = 0) => ({
+  metadata: { ext: "txt", created, updated: created, size: kvSize, kvSize, gz: 0, protected: prot },
+});
+await qKv.put("p:q0000", JSON.stringify({ id: "q0000", content: "p", ext: "txt" }), seedMeta("2020-01-01T00:00:00.000Z", 100, 1));
+await qKv.put("p:q0001", JSON.stringify({ id: "q0001", content: "a", ext: "txt" }), seedMeta("2021-01-01T00:00:00.000Z", 300, 0));
+await qKv.put("p:q0002", JSON.stringify({ id: "q0002", content: "b", ext: "txt" }), seedMeta("2022-01-01T00:00:00.000Z", 300, 0));
+await qKv.put("p:q0003", JSON.stringify({ id: "q0003", content: "c", ext: "txt" }), seedMeta("2023-01-01T00:00:00.000Z", 200, 0));
+
+res = await worker.fetch(
+  new Request(BASE + "/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "prune_pastes", arguments: { enforce_quota: true } },
+    }),
+  }),
+  qEnv,
+  {},
+);
+const qDry = (await res.json()).result.structuredContent;
+check(
+  "enforce_quota dry_run flags oldest unprotected & skips protected",
+  qDry.status === "would_evict" && qDry.matched_count === 1 && qDry.candidates[0].id === "q0001" && qDry.skipped_protected === 1,
+  JSON.stringify(qDry),
+);
+
+await worker.scheduled({ cron: "0 3 * * *" }, qEnv, {});
+check(
+  "scheduled() evicts oldest & keeps newer + protected",
+  (await qKv.get("p:q0001")) === null && (await qKv.get("p:q0000")) !== null && (await qKv.get("p:q0002")) !== null && (await qKv.get("p:q0003")) !== null,
+);
+
+res = await worker.fetch(new Request(BASE + "/stats"), qEnv, {});
+const qStats = await res.json();
+check(
+  "/stats exposes quota & last_run without leaking m:last_run",
+  qStats.paste_count === 3 && qStats.quota.over_threshold === false && qStats.quota.last_run?.status === "evicted" && qStats.quota.last_run?.deleted_count === 1,
+  JSON.stringify(qStats.quota),
+);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
