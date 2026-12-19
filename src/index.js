@@ -159,6 +159,33 @@ function json(data, status = 200, headers = {}) {
   });
 }
 
+function prettyJson(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data, null, 2) + "\n", {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...CORS,
+      ...headers,
+    },
+  });
+}
+
+function wantsHtml(request, url) {
+  const fmt = (url.searchParams.get("format") || "").toLowerCase();
+  if (fmt === "html") return true;
+  if (fmt === "json") return false;
+  return (request.headers.get("Accept") || "").toLowerCase().includes("text/html");
+}
+
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KiB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
 function html(body, status = 200, headers = {}) {
   return new Response(body, {
     status,
@@ -1492,6 +1519,154 @@ ed.addEventListener("drop",function(e){var f=e.dataTransfer.files[0];if(!f)retur
 })();</script></body></html>`;
 }
 
+function statsPage(base, stats) {
+  const q = stats.quota || {};
+  const usagePct = Number(q.usage_pct || 0);
+  const barW = Math.min(100, Math.max(usagePct > 0 ? 1 : 0, usagePct));
+  const highPct = Number(q.high_watermark_pct ?? 75);
+  const tgtPct = Number(q.target_pct ?? 65);
+  const barColor = q.over_threshold ? "var(--danger)" : usagePct > tgtPct ? "var(--warn-line)" : "var(--ok)";
+  const savedPct = stats.logical_bytes > 0 ? Math.max(0, Math.round((1 - stats.stored_kv_bytes / stats.logical_bytes) * 100)) : 0;
+  const gzW = stats.logical_bytes > 0 ? Math.min(100, Math.max(2, (stats.stored_kv_bytes / stats.logical_bytes) * 100)) : 0;
+
+  // Tiny inline SVG donut (permanent vs expiring vs burn)
+  const total = Math.max(1, stats.paste_count || 0);
+  const burn = stats.burn_after_read_count || 0;
+  const exp = Math.max(0, (stats.expiring_count || 0) - burn);
+  const perm = Math.max(0, (stats.paste_count || 0) - exp - burn);
+  const c = 100; // pathLength=100
+  const pPerm = (perm / total) * c;
+  const pExp = (exp / total) * c;
+  const pBurn = (burn / total) * c;
+
+  const maxLarge = Math.max(1, ...(stats.largest || []).map((p) => p.kv_size || p.size || 0));
+  const largestRows = (stats.largest || []).length
+    ? stats.largest
+        .map((p) => {
+          const sz = p.kv_size ?? p.size ?? 0;
+          const w = Math.max(2, Math.round((sz / maxLarge) * 100));
+          const href = `${escapeHtml(base)}/${escapeHtml(p.id)}${MD_EXTS.has(p.ext) || CODE_EXTS.has(p.ext) ? `.${escapeHtml(p.ext)}` : ""}`;
+          return `<tr><td><a href="${href}">${escapeHtml(p.id)}</a></td><td><span class="pill">${escapeHtml(p.ext)}</span></td><td class="muted">${escapeHtml(p.filename || "—")}</td><td class="num">${fmtBytes(sz)}<div class="mini"><i style="width:${w}%"></i></div></td></tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="4" class="muted">No pastes stored.</td></tr>`;
+
+  const oldRows = (stats.oldest_permanent || []).length
+    ? stats.oldest_permanent
+        .map((p) => {
+          const href = `${escapeHtml(base)}/${escapeHtml(p.id)}${MD_EXTS.has(p.ext) || CODE_EXTS.has(p.ext) ? `.${escapeHtml(p.ext)}` : ""}`;
+          return `<tr><td><a href="${href}">${escapeHtml(p.id)}</a></td><td><span class="pill">${escapeHtml(p.ext)}</span></td><td class="muted" style="font-family:var(--mono)">${escapeHtml((p.created || "").slice(0, 10) || "—")}</td><td class="num">${fmtBytes(p.kv_size ?? p.size ?? 0)}</td></tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="4" class="muted">No permanent pastes.</td></tr>`;
+
+  const lr = q.last_run;
+  const lrText = lr
+    ? `Last run ${escapeHtml(lr.ran_at)} &middot; status: <code>${escapeHtml(lr.status)}</code> &middot; deleted: ${lr.deleted_count ?? 0} (${fmtBytes(lr.freed_kv_bytes || 0)})`
+    : `Next scheduled run: <code>${escapeHtml(q.cron || "0 3 * * *")}</code> UTC (pending first run)`;
+
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stats | ${SERVER_NAME}</title>
+<style>${SHARED_CSS}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
+.kpi{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px}
+.kpi .lbl{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.kpi .val{font:700 22px/1.25 var(--mono);margin-top:4px}
+.kpi .sub{font-size:11.5px;color:var(--muted);margin-top:2px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:14px}
+.qbar{position:relative;height:12px;border-radius:99px;background:var(--soft);border:1px solid var(--line);margin:10px 0 8px;overflow:visible}
+.qbar>i{display:block;height:100%;border-radius:99px}
+.mk{position:absolute;top:-4px;bottom:-4px;width:2px;background:var(--muted);border-radius:1px}.mk.hi{background:var(--danger)}
+.donut-row{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.donut{width:88px;height:88px;flex:none;transform:rotate(-90deg)}
+.leg{display:flex;flex-direction:column;gap:5px;font-size:12.5px}
+.leg span{display:flex;align-items:center;gap:7px}.sw{width:10px;height:10px;border-radius:3px;display:inline-block}
+h2{margin:0 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}th{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+td.num{text-align:right;font-family:var(--mono);white-space:nowrap}
+.mini{height:3px;background:var(--soft);border-radius:2px;margin-top:3px}.mini>i{display:block;height:100%;background:var(--accent);border-radius:2px}
+tr:last-child td{border-bottom:0}</style></head>
+<body>
+<header class="nav"><a class="brand" href="/"><span class="dot"></span>${SERVER_NAME}</a><span class="pill">Stats</span><span class="sp"></span>
+<a class="btn" href="/stats?format=json">View JSON</a><a class="btn" href="/health">Health</a><a class="btn pri" href="/web">New Paste</a></header>
+<main class="wrap">
+<section class="kpis">
+  <div class="kpi"><div class="lbl">Pastes</div><div class="val">${stats.paste_count}</div><div class="sub">${stats.list_complete ? "complete scan" : "first 1,000 keys"}</div></div>
+  <div class="kpi"><div class="lbl">Stored KV</div><div class="val">${fmtBytes(stats.stored_kv_bytes)}</div><div class="sub">${fmtBytes(stats.logical_bytes)} logical</div></div>
+  <div class="kpi"><div class="lbl">Compression</div><div class="val">${savedPct}%</div><div class="sub">${stats.compressed_count} gzipped &middot; ratio ${stats.compression_ratio}</div></div>
+  <div class="kpi"><div class="lbl">Quota Usage</div><div class="val">${usagePct}%</div><div class="sub">${fmtBytes(q.limit_bytes || 1e9)} limit</div></div>
+</section>
+<section class="card">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+    <h2 style="margin:0">KV Quota &amp; Self-Maintenance</h2>
+    <span class="pill ${q.over_threshold ? "del" : "ok"}">${q.over_threshold ? "Over watermark" : "Healthy"}</span>
+  </div>
+  <div class="qbar"><i style="width:${barW}%;background:${barColor}"></i><span class="mk" style="left:${tgtPct}%" title="Target ${tgtPct}%"></span><span class="mk hi" style="left:${highPct}%" title="Evict above ${highPct}%"></span></div>
+  <div class="muted" style="font-size:12px;display:flex;gap:12px;flex-wrap:wrap;justify-content:space-between">
+    <span>Target: <b>${tgtPct}%</b> (${fmtBytes(q.target_bytes || 0)}) &middot; Evict above: <b>${highPct}%</b> (${fmtBytes(q.high_watermark_bytes || 0)})</span>
+    <span>${lrText}</span>
+  </div>
+</section>
+<div class="grid2">
+  <section class="card"><h2>Retention Mix</h2>
+    <div class="donut-row">
+      <svg class="donut" viewBox="0 0 36 36" aria-label="Paste retention breakdown">
+        <circle cx="18" cy="18" r="15.915" fill="none" stroke="var(--soft)" stroke-width="3.6"/>
+        ${perm > 0 ? `<circle cx="18" cy="18" r="15.915" fill="none" stroke="var(--accent)" stroke-width="3.6" pathLength="100" stroke-dasharray="${pPerm} ${c}"/>` : ""}
+        ${exp > 0 ? `<circle cx="18" cy="18" r="15.915" fill="none" stroke="var(--ok)" stroke-width="3.6" pathLength="100" stroke-dasharray="${pExp} ${c}" stroke-dashoffset="${-pPerm}"/>` : ""}
+        ${burn > 0 ? `<circle cx="18" cy="18" r="15.915" fill="none" stroke="var(--warn-line)" stroke-width="3.6" pathLength="100" stroke-dasharray="${pBurn} ${c}" stroke-dashoffset="${-(pPerm + pExp)}"/>` : ""}
+      </svg>
+      <div class="leg">
+        <span><i class="sw" style="background:var(--accent)"></i>Permanent: <b>${perm}</b></span>
+        <span><i class="sw" style="background:var(--ok)"></i>Expiring (TTL): <b>${exp}</b></span>
+        <span><i class="sw" style="background:var(--warn-line)"></i>Burn-after-read: <b>${burn}</b></span>
+      </div>
+    </div>
+  </section>
+  <section class="card"><h2>Gzip Footprint</h2>
+    <div style="font-size:12.5px;margin-bottom:6px">Stored <b>${fmtBytes(stats.stored_kv_bytes)}</b> vs logical <b>${fmtBytes(stats.logical_bytes)}</b></div>
+    <div class="qbar" style="margin:6px 0"><i style="width:${gzW}%;background:var(--accent)"></i></div>
+    <div class="muted" style="font-size:12px">Records &ge; 512 B compress automatically via gzip when smaller. ${stats.compressed_count} of ${stats.paste_count} pastes currently compressed.</div>
+  </section>
+</div>
+<div class="grid2">
+  <section class="card"><h2>Largest Pastes</h2><table><thead><tr><th>ID</th><th>Ext</th><th>Filename</th><th style="text-align:right">KV Size</th></tr></thead><tbody>${largestRows}</tbody></table></section>
+  <section class="card"><h2>Oldest Permanent</h2><table><thead><tr><th>ID</th><th>Ext</th><th>Created</th><th style="text-align:right">KV Size</th></tr></thead><tbody>${oldRows}</tbody></table></section>
+</div>
+</main></body></html>`;
+}
+
+function healthPage(base, info) {
+  const mcpUrl = escapeHtml(info.mcp);
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Health | ${SERVER_NAME}</title>
+<style>${SHARED_CSS}
+.hc{max-width:480px;margin:12vh auto;padding:28px;text-align:center}
+.pulse{width:10px;height:10px;border-radius:99px;background:var(--ok);display:inline-block;box-shadow:0 0 0 4px var(--ok-bg)}
+.hrow{display:flex;justify-content:center;align-items:center;gap:10px;margin-bottom:10px}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--line);font-size:12.5px}.kv:last-child{border-bottom:0}</style></head>
+<body>
+<header class="nav"><a class="brand" href="/"><span class="dot"></span>${SERVER_NAME}</a><span class="pill">Health</span><span class="sp"></span><a class="btn" href="/health?format=json">View JSON</a><a class="btn" href="/stats">Stats</a></header>
+<main class="card hc">
+  <div class="hrow"><span class="pulse"></span><span class="pill ok">Operational</span><span class="pill">v${escapeHtml(info.version)}</span></div>
+  <h1 style="margin:6px 0 18px;font-size:20px;letter-spacing:-.02em">${escapeHtml(info.service)}</h1>
+  <div style="text-align:left;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:4px 12px;margin-bottom:16px">
+    <div class="kv"><span class="muted">Status</span><b>OK</b></div>
+    <div class="kv"><span class="muted">MCP Endpoint</span><code style="font-size:11.5px;word-break:break-all">${mcpUrl}</code></div>
+    <div class="kv"><span class="muted">Storage</span><span>Cloudflare KV (gzip)</span></div>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+    <button type="button" class="btn" data-copy="${mcpUrl}">Copy MCP URL</button>
+    <a class="btn" href="/stats">Storage Stats</a>
+    <a class="btn" href="/.well-known/mcp.json">mcp.json</a>
+    <a class="btn pri" href="/web">New Paste</a>
+  </div>
+</main>${COPY_SCRIPT}</body></html>`;
+}
+
 function errorPage(status, message) {
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${status} | ${SERVER_NAME}</title>
@@ -2477,7 +2652,7 @@ export default {
           return text("Method Not Allowed\n", 405, { Allow: "GET, HEAD, OPTIONS" });
         }
         const base = baseUrl(request, env);
-        return json(serverDiscoveryCard(base), 200, {
+        return prettyJson(serverDiscoveryCard(base), 200, {
           "Cache-Control": "public, max-age=300",
           Link: mcpLinkHeader(base),
         });
@@ -2496,15 +2671,23 @@ export default {
 
       if (path === "/health" || path === "/healthz") {
         const base = baseUrl(request, env);
-        return json({ ok: true, service: SERVER_NAME, version: SERVER_VERSION, mcp: `${base}/mcp` });
+        const info = { ok: true, service: SERVER_NAME, version: SERVER_VERSION, mcp: `${base}/mcp` };
+        if (wantsHtml(request, url)) {
+          return html(healthPage(base, info), 200, { Link: mcpLinkHeader(base) });
+        }
+        return prettyJson(info, 200, { Link: mcpLinkHeader(base) });
       }
 
       if (path === "/stats") {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return text("Method Not Allowed\n", 405, { Allow: "GET, HEAD, OPTIONS" });
         }
+        const base = baseUrl(request, env);
         const { stats } = await listPastesSorted(env, { limit: 1, includeStats: true });
-        return json(stats, 200, { Link: mcpLinkHeader(baseUrl(request, env)) });
+        if (wantsHtml(request, url)) {
+          return html(statsPage(base, stats), 200, { Link: mcpLinkHeader(base) });
+        }
+        return prettyJson(stats, 200, { Link: mcpLinkHeader(base) });
       }
 
       // --- home / docs ----------------------------------------------
@@ -2514,7 +2697,7 @@ export default {
           const accept = (request.headers.get("Accept") || "").toLowerCase();
           const headers = { Link: mcpLinkHeader(base) };
           if (accept.includes("application/json")) {
-            return json(serverDiscoveryCard(base), 200, { ...headers, "Cache-Control": "public, max-age=60" });
+            return prettyJson(serverDiscoveryCard(base), 200, { ...headers, "Cache-Control": "public, max-age=60" });
           }
           if (accept.includes("text/markdown")) {
             return markdownResp(llmsTxt(base), 200, { ...headers, "Cache-Control": "public, max-age=60" });

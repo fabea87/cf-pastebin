@@ -582,5 +582,22 @@ check(
   JSON.stringify(qStats.quota),
 );
 
+console.log("== beautified stats, health & pretty mcp.json ==");
+res = await worker.fetch(new Request(BASE + "/.well-known/mcp.json"), qEnv, {});
+const rawCard = await res.text();
+check("mcp.json is pretty-printed", rawCard.includes("\n  \"name\": \"cf-pastebin\"") && rawCard.endsWith("\n"));
+
+res = await worker.fetch(new Request(BASE + "/stats", { headers: { Accept: "text/html" } }), qEnv, {});
+const statsHtml = await res.text();
+check("GET /stats Accept: text/html renders dashboard with SVG donut", res.status === 200 && res.headers.get("content-type").startsWith("text/html") && statsHtml.includes("<svg") && statsHtml.includes("KV Quota"));
+
+res = await worker.fetch(new Request(BASE + "/stats?format=json", { headers: { Accept: "text/html" } }), qEnv, {});
+const statsRawJson = await res.text();
+check("GET /stats?format=json returns pretty JSON", res.headers.get("content-type").startsWith("application/json") && statsRawJson.includes("\n  \"paste_count\""));
+
+res = await worker.fetch(new Request(BASE + "/health", { headers: { Accept: "text/html" } }), qEnv, {});
+const healthHtml = await res.text();
+check("GET /health Accept: text/html renders status card", res.status === 200 && healthHtml.includes("Operational") && healthHtml.includes("Copy MCP URL"));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

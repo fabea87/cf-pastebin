@@ -22,10 +22,10 @@ paste.rs-compatible pastebin on Cloudflare Workers (KV storage), plus Markdown r
 | `GET/HEAD` | `/raw/<id>` | Alias for raw (also supports `DELETE`). |
 | `DELETE` | `/<id>` | Delete (rate limited). `403` if the paste was created with `X-Delete-Token` and the token is missing/wrong. |
 | `GET/POST` | `/web` | paste.rs-style web form with optional filename, TTL, delete token, and burn-after-reading. POST → `303` to `/<id>.<ext>`. |
-| `GET` | `/stats` | KV storage, gzip compression, and quota/self-maintenance breakdown (`quota.usage_pct`, `quota.over_threshold`, `quota.last_run`, `largest`, `oldest_permanent`). |
-| `GET` | `/.well-known/mcp.json` | Machine-readable MCP discovery card. |
+| `GET` | `/stats` | Visual HTML dashboard for browsers (`Accept: text/html`, SVG retention donut + quota/gzip bars + largest/oldest tables), or pretty-printed JSON for API/CLI (`?format=json`). |
+| `GET` | `/.well-known/mcp.json` | Pretty-printed, machine-readable MCP discovery card. |
 | `GET` | `/llms.txt` | Concise Markdown reference for agents/LLMs. |
-| `GET` | `/health` | Health probe JSON. |
+| `GET` | `/health` | Visual status card for browsers (`Accept: text/html`) or pretty-printed JSON (`?format=json`). |
 | `POST` | `/mcp` | MCP (JSON-RPC 2.0, stateless streamable HTTP). |
 
 Deviation from paste.rs: oversized uploads return `413` instead of a `206` partial paste (no silent data loss).
