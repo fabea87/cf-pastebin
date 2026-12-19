@@ -1462,7 +1462,7 @@ h2{margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;c
 <pre class="codebox">${escapeHtml(curlBurn)}<button type="button" class="btn cp" data-copy="${escapeHtml(curlBurn)}">Copy</button></pre>
 <pre class="codebox">${escapeHtml(curlDel)}<button type="button" class="btn cp" data-copy="${escapeHtml(curlDel)}">Copy</button></pre>
 <p class="muted" style="font-size:12px;margin:10px 0 0">Headers: <code>X-Delete-Token</code>, <code>X-Filename</code> (auto-infers ext) &middot; Content negotiation on <code>GET /</code>: <code>Accept: application/json</code> or <code>text/markdown</code></p></section>
-<footer class="foot"><a href="/web">${sb}/web</a><a href="/.well-known/mcp.json">${sb}/.well-known/mcp.json</a><a href="/llms.txt">${sb}/llms.txt</a><a href="/stats">${sb}/stats</a><a href="/health">${sb}/health</a></footer>
+<footer class="foot"><a href="/web">web</a><a href="/.well-known/mcp.json">mcp.json</a><a href="/llms.txt">llms.txt</a><a href="/stats">stats</a><a href="/health">health</a></footer>
 </main>${COPY_SCRIPT}</body></html>`;
 }
 
